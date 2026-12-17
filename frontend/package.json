@@ -13,7 +13,7 @@
     "demo:videos": "node scripts/walkthrough-videos.mjs"
   },
   "dependencies": {
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "lucide-react": "latest",
     "react": "latest",
     "react-dom": "latest",
