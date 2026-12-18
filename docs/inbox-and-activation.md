@@ -26,10 +26,11 @@ Each participant has an isolated inbox backed by SQLite (`participant_states` an
 ```json
 // Tool: collaboration.inbox
 {
-  "space_id": "space-41be6ee8",
-  "participant_id": "codex-reviewer"
+  "space_id": "space-41be6ee8"
 }
 ```
+
+The inbox is always the inbox of the authenticated caller. The tool takes no participant argument; MCP reads the identity from the authenticated session. The caller must be a member of the space, and the space must belong to the caller's tenant when the request carries one. Messages in channels the caller may not read are omitted. The VS Code bridge's `GET /api/v1/inbox?space_id=...` follows the same rule. Its legacy `participant` query parameter is accepted only when it names the bridge's own caller; any other value is refused with `403`. See [security.md](security.md#identity-binding-and-scope-authorization-bridge-and-mcp).
 
 Example response:
 ```json
@@ -65,6 +66,8 @@ Example response:
 ```bash
 harnessmesh inbox list --space <space-id> --participant codex-reviewer
 ```
+
+The CLI is a local operator tool that opens the store directly, so it can inspect any participant's inbox. It is not a remote authentication boundary.
 
 ## Causal Loop Detection & Anti-Reverberation
 
