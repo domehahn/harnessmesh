@@ -800,6 +800,19 @@ func parseACL(raw string) map[string]struct{} {
 	return allowed
 }
 
+// authorizeChange authorizes caller for an existing MeshCommit change: when
+// the change belongs to a collaboration space, caller must be allowed to
+// access that space (membership + tenant). Unknown changes are left to the
+// engine to report.
+func (s *Server) authorizeChange(ctx context.Context, changeID, caller string) error {
+	chg, err := s.engine.GetMeshChange(ctx, changeID)
+	if err != nil || chg == nil || chg.SpaceID == "" {
+		return nil
+	}
+	_, err = s.engine.AuthorizeSpaceAccess(ctx, chg.SpaceID, caller)
+	return err
+}
+
 func (s *Server) authorizeProject(projectID string) error {
 	if len(s.allowedProjects) == 0 || projectID == "" {
 		return nil
@@ -1990,6 +2003,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if pubReq.SpaceID == "" {
 			pubReq.SpaceID = s.sessionID
 		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, pubReq.SpaceID, caller); err != nil {
+			return nil, err
+		}
 		return s.engine.Publish(ctx, &pubReq)
 
 	case "collaboration.reply":
@@ -2016,6 +2032,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if spaceID == "" {
 			spaceID = s.sessionID
 		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
+		}
 		return s.engine.PublishReply(ctx, spaceID, repReq.Channel, repReq.ThreadID, caller, repReq.Message, repReq.Mentions, repReq.Scope)
 
 	case "collaboration.inbox":
@@ -2030,6 +2049,12 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if spaceID == "" {
 			spaceID = s.sessionID
 		}
+		// The inbox is always the authenticated caller's own; the caller
+		// must be a member of the space and the space must belong to the
+		// caller's tenant (when the request carries one).
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
+		}
 		return s.engine.GetInbox(ctx, spaceID, caller, nil, inReq.UnreadOnly)
 
 	case "collaboration.channels":
@@ -2042,6 +2067,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		spaceID := chReq.SpaceID
 		if spaceID == "" {
 			spaceID = s.sessionID
+		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
 		}
 		return s.engine.SpaceService().ListChannels(ctx, spaceID)
 
@@ -2058,7 +2086,30 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if spaceID == "" {
 			spaceID = s.sessionID
 		}
-		return s.engine.Store().GetSpaceMessages(ctx, spaceID, thReq.Channel, thReq.ThreadID, 100)
+		space, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.engine.CheckChannelRead(ctx, space, thReq.Channel, caller); err != nil {
+			return nil, err
+		}
+		msgs, err := s.engine.Store().GetSpaceMessages(ctx, spaceID, thReq.Channel, thReq.ThreadID, 100)
+		if err != nil {
+			return nil, err
+		}
+		readable := map[string]bool{}
+		visible := make([]*protocol.PeerEnvelope, 0, len(msgs))
+		for _, m := range msgs {
+			ok, seen := readable[m.ChannelID]
+			if !seen {
+				ok = s.engine.CheckChannelRead(ctx, space, m.ChannelID, caller) == nil
+				readable[m.ChannelID] = ok
+			}
+			if ok {
+				visible = append(visible, m)
+			}
+		}
+		return visible, nil
 
 	case "collaboration.subscribe":
 		var sub protocol.Subscription
@@ -2071,6 +2122,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		sub.ParticipantID = caller
 		if sub.SpaceID == "" {
 			sub.SpaceID = s.sessionID
+		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, sub.SpaceID, caller); err != nil {
+			return nil, err
 		}
 		if err := s.engine.Subscribe(ctx, &sub); err != nil {
 			return nil, err
@@ -2100,6 +2154,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		spaceID := unsubReq.SpaceID
 		if spaceID == "" {
 			spaceID = s.sessionID
+		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
 		}
 		// Authorization check: verify subscription ownership
 		subs, err := s.engine.Store().GetParticipantSubscriptions(ctx, spaceID, caller)
@@ -2154,6 +2211,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if spaceID == "" {
 			spaceID = s.sessionID
 		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
+		}
 		if decReq.Action == "accept" {
 			return s.engine.AcceptDecision(ctx, spaceID, decReq.DecisionID, caller)
 		}
@@ -2169,6 +2229,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		spaceID := stReq.SpaceID
 		if spaceID == "" {
 			spaceID = s.sessionID
+		}
+		if _, err := s.engine.AuthorizeSpaceAccess(ctx, spaceID, caller); err != nil {
+			return nil, err
 		}
 		return s.engine.SpaceStatus(ctx, spaceID)
 
@@ -2355,9 +2418,18 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if err := json.Unmarshal(argsJSON, &req); err != nil {
 			return nil, fmt.Errorf("parse change.create args: %w", err)
 		}
-		author := req.Author
-		if author == "" {
-			author = caller
+		// The change author is always the authenticated caller: a request
+		// naming another participant (e.g. the designated writer) is
+		// refused, never honored, so a non-writable caller cannot open a
+		// MeshCommit transaction under the writer's identity.
+		if req.Author != "" && req.Author != caller {
+			return nil, fmt.Errorf("cannot spoof author identity %q (authenticated as %q)", req.Author, caller)
+		}
+		author := caller
+		if req.SpaceID != "" {
+			if _, err := s.engine.AuthorizeSpaceAccess(ctx, req.SpaceID, caller); err != nil {
+				return nil, err
+			}
 		}
 		sessID := req.SessionID
 		if sessID == "" {
@@ -2395,6 +2467,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if req.ChangeID == "" {
 			return nil, fmt.Errorf("change_id is required")
 		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
+		}
 		return s.engine.PrepareChange(ctx, req.ChangeID, caller)
 
 	case "change.status":
@@ -2406,6 +2481,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		}
 		if req.ChangeID == "" {
 			return nil, fmt.Errorf("change_id is required")
+		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
 		}
 		chg, err := s.engine.GetMeshChange(ctx, req.ChangeID)
 		if err != nil || chg == nil {
@@ -2431,6 +2509,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if req.ChangeID == "" {
 			return nil, fmt.Errorf("change_id is required")
 		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
+		}
 		paths, err := s.engine.GetChangePaths(ctx, req.ChangeID)
 		if err != nil {
 			return nil, err
@@ -2450,6 +2531,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		}
 		if req.ChangeID == "" || req.ObligationID == "" {
 			return nil, fmt.Errorf("change_id and obligation_id are required")
+		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
 		}
 		return s.engine.ExecuteProof(ctx, req.ChangeID, req.ObligationID)
 
@@ -2471,6 +2555,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		}
 		if req.ChangeID == "" || req.EvidenceType == "" || req.Result == "" {
 			return nil, fmt.Errorf("change_id, evidence_type, and result ('passed'/'failed') are required")
+		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
 		}
 		if req.SourceParticipant != "" && req.SourceParticipant != caller {
 			return nil, fmt.Errorf("cannot spoof participant identity %q (authenticated as %q)", req.SourceParticipant, caller)
@@ -2501,6 +2588,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		if req.ChangeID == "" {
 			return nil, fmt.Errorf("change_id is required")
 		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
+		}
 		return s.engine.AbortChange(ctx, req.ChangeID, caller, req.Reason)
 
 	case "change.commit_status":
@@ -2512,6 +2602,9 @@ func (s *Server) executeToolUnsafe(ctx context.Context, toolName string, argsJSO
 		}
 		if req.ChangeID == "" {
 			return nil, fmt.Errorf("change_id is required")
+		}
+		if err := s.authorizeChange(ctx, req.ChangeID, caller); err != nil {
+			return nil, err
 		}
 		gate, err := s.engine.EvaluateGate(ctx, req.ChangeID)
 		if err != nil {

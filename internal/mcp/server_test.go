@@ -515,7 +515,11 @@ func TestMCPServer_ChangeTools(t *testing.T) {
 		Repo:   repoDir,
 	})
 
-	server := NewServer(eng, "", "test-caller")
+	// The authenticated caller is the change author: change.create refuses
+	// an "author" naming any other participant (see
+	// TestMCPServer_ChangeCreateRejectsSpoofedAuthor), so the server is
+	// bound to the same identity the request names.
+	server := NewServer(eng, "", "antigravity")
 
 	// 1. change.create
 	createCall := []byte(`{

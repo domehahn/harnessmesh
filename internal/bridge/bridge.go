@@ -14,6 +14,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"github.com/domehahn/harnessmesh/internal/config"
 	"github.com/domehahn/harnessmesh/internal/protocol"
 	"github.com/domehahn/harnessmesh/internal/provenance"
+	"github.com/domehahn/harnessmesh/internal/tenant"
 )
 
 const (
@@ -191,13 +193,20 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if !s.authorized(r) {
+		ok, identity := s.authenticate(r)
+		if !ok {
 			s.denials.Add(1)
 			if r.URL.Path != "/api/v1/events/ws" {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="harnessmesh-bridge"`)
 			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		if identity != nil {
+			// Tenant identity comes only from the authenticated token
+			// (OAuth introspection), never from a request field; the engine's
+			// space/session authorization reads it from the context.
+			r = r.WithContext(tenant.WithIdentity(r.Context(), *identity))
 		}
 
 		if !s.allowRequest(time.Now()) {
@@ -232,29 +241,37 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (w *statusWriter) WriteHeader(status int) {
-	if w.status != http.StatusOK {
+	if w.wroteHeader {
 		return
 	}
+	w.wroteHeader = true
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *statusWriter) Write(body []byte) (int, error) {
-	if w.status == http.StatusOK {
+	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(body)
 }
 
-func (s *Server) authorized(r *http.Request) bool {
+// authenticate validates the request's bearer token. It returns whether the
+// request is authenticated and, when the token was validated by OAuth
+// introspection and carries a subject and tenant, the tenant identity the
+// request is bound to. The participant identity is always the bridge's
+// configured Caller (see resolveCaller); a static bridge token is issued
+// per bridge instance and therefore per caller.
+func (s *Server) authenticate(r *http.Request) (bool, *tenant.Identity) {
 	if s.cfg.Token == "" && s.cfg.TokenFile == "" && s.cfg.OAuthIntrospectionURL == "" {
 		// Fail closed: an unconfigured bridge accepts no requests, matching
 		// the MCP server's "no unauthenticated remote endpoint" invariant.
-		return false
+		return false, nil
 	}
 	authHeader := r.Header.Get("Authorization")
 	token := strings.TrimPrefix(authHeader, "Bearer ")
@@ -262,13 +279,20 @@ func (s *Server) authorized(r *http.Request) bool {
 		token = r.URL.Query().Get("token")
 	}
 	if auth.MatchToken(s.cfg.Token, s.cfg.TokenFile, token) {
-		return true
+		return true, nil
 	}
 	if s.cfg.OAuthIntrospectionURL == "" {
-		return false
+		return false, nil
 	}
 	info, ok := auth.IntrospectToken(r.Context(), s.cfg.OAuthIntrospectionURL, token, s.cfg.OAuthClientSecret)
-	return ok && auth.HasScope(info, s.cfg.RequiredScope)
+	if !ok || !auth.HasScope(info, s.cfg.RequiredScope) {
+		return false, nil
+	}
+	identity := tenant.Identity{Subject: info.Subject, Tenant: info.Tenant, Roles: info.Roles, Scopes: info.Scopes}
+	if !identity.Valid() {
+		return true, nil
+	}
+	return true, &identity
 }
 
 func (s *Server) allowRequest(now time.Time) bool {
@@ -344,6 +368,9 @@ func writeError(w http.ResponseWriter, status int, err error) {
 }
 
 func statusForEngineError(err error) int {
+	if errors.Is(err, collaboration.ErrSpaceAccessDenied) {
+		return http.StatusForbidden
+	}
 	switch err.(type) {
 	case *protocol.PolicyDeniedError, *protocol.WriterConflictError, *protocol.ChannelAccessDeniedError:
 		return http.StatusForbidden
@@ -423,9 +450,11 @@ func errSpoof(claimed, actual string) error {
 }
 
 // resolveCaller returns the bridge's own caller identity, or an error if
-// claimed names a different identity. Every mutating endpoint uses this so
-// a request body can never assert an identity other than the one this
-// bridge instance is configured/authenticated as.
+// claimed names a different identity. Every endpoint that accepts a
+// participant-naming field (request body or query string) uses this so a
+// request can never assert an identity other than the one this bridge
+// instance is configured/authenticated as; callers answer a mismatch with
+// 403, never by silently substituting or honoring the claimed identity.
 func (s *Server) resolveCaller(claimed string) (string, error) {
 	if claimed != "" && claimed != s.cfg.Caller {
 		return "", errSpoof(claimed, s.cfg.Caller)

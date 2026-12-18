@@ -14,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/domehahn/harnessmesh/internal/protocol"
+	"github.com/domehahn/harnessmesh/internal/tenant"
 )
 
 // BridgeProtocolVersion identifies the versioned WebSocket event envelope
@@ -75,6 +76,17 @@ type wsClient struct {
 	spaceID   string // "" = all spaces the caller may see
 	closeOnce sync.Once
 	hub       *hub
+	// authCtx carries the authenticated (tenant) identity of the request
+	// that opened this connection, so every broadcast is re-authorized
+	// against it. nil means no tenant identity (static bridge token).
+	authCtx context.Context
+}
+
+// replayEntry is one encoded envelope in the replay ring, tagged with the
+// space it belongs to so catch-up reads can be authorized per space.
+type replayEntry struct {
+	spaceID string
+	raw     []byte
 }
 
 func (h *hub) register(c *wsClient) {
@@ -91,23 +103,44 @@ func (h *hub) unregister(c *wsClient) {
 }
 
 // broadcast fans an already-encoded event out to every client subscribed to
-// its space (or to all spaces). A client whose send queue is full is
-// disconnected immediately instead of blocking the broadcaster or growing
+// its space (or to all spaces) for which allow (if non-nil) returns true.
+// allow is evaluated outside the hub lock. A client whose send queue is full
+// is disconnected immediately instead of blocking the broadcaster or growing
 // unboundedly — this is the slow-consumer bound.
-func (h *hub) broadcast(spaceID string, encoded []byte) {
+func (h *hub) broadcast(spaceID string, encoded []byte, allow func(*wsClient) bool) {
 	h.eventsBroadcast.Add(1)
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	candidates := make([]*wsClient, 0, len(h.clients))
 	for c := range h.clients {
 		if c.spaceID != "" && spaceID != "" && c.spaceID != spaceID {
 			continue
 		}
-		select {
-		case c.send <- encoded:
-		default:
-			h.droppedSlowClients.Add(1)
-			go h.disconnectSlow(c)
+		candidates = append(candidates, c)
+	}
+	h.mu.RUnlock()
+
+	for _, c := range candidates {
+		if allow != nil && !allow(c) {
+			continue
 		}
+		h.deliver(c, encoded)
+	}
+}
+
+// deliver performs a non-blocking send to c if it is still registered. The
+// registration check and the send happen under the read lock so a
+// concurrent unregister (which closes c.send) cannot race the send.
+func (h *hub) deliver(c *wsClient, encoded []byte) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if _, ok := h.clients[c]; !ok {
+		return
+	}
+	select {
+	case c.send <- encoded:
+	default:
+		h.droppedSlowClients.Add(1)
+		go h.disconnectSlow(c)
 	}
 }
 
@@ -118,10 +151,10 @@ func (h *hub) disconnectSlow(c *wsClient) {
 	}
 }
 
-func (h *hub) recordForReplay(eventID string, encoded []byte) {
+func (h *hub) recordForReplay(eventID, spaceID string, encoded []byte) {
 	h.replayMu.Lock()
 	defer h.replayMu.Unlock()
-	h.replay.Value = encoded
+	h.replay.Value = replayEntry{spaceID: spaceID, raw: encoded}
 	h.replay = h.replay.Next()
 	h.replaySeq[eventID] = struct{}{}
 	if len(h.replaySeq) > replayBufferSize*2 {
@@ -130,18 +163,20 @@ func (h *hub) recordForReplay(eventID string, encoded []byte) {
 	}
 }
 
-// recentEvents returns up to replayBufferSize most-recently broadcast raw
+// recentEvents returns up to replayBufferSize most-recently broadcast
 // envelopes, oldest first, for GET /api/v1/events catch-up polling and for
 // a freshly (re)connected WebSocket client that wants a short backfill.
-func (h *hub) recentEvents() [][]byte {
+// Callers must filter entries by space authorization before returning them.
+func (h *hub) recentEvents() []replayEntry {
 	h.replayMu.Lock()
 	defer h.replayMu.Unlock()
-	out := make([][]byte, 0, replayBufferSize)
+	out := make([]replayEntry, 0, replayBufferSize)
 	h.replay.Do(func(v any) {
-		if v == nil {
+		entry, ok := v.(replayEntry)
+		if !ok {
 			return
 		}
-		out = append(out, v.([]byte))
+		out = append(out, entry)
 	})
 	return out
 }
@@ -156,6 +191,12 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	spaceID := r.URL.Query().Get("space_id")
+	if spaceID != "" {
+		if _, ok := s.authorizeSpace(w, r, spaceID); !ok {
+			return
+		}
+	}
+	authCtx := context.WithoutCancel(r.Context())
 
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -173,15 +214,23 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		send:    make(chan []byte, wsSendQueueSize),
 		spaceID: spaceID,
 		hub:     s.hub,
+		authCtx: authCtx,
 	}
 	s.hub.register(c)
 	s.wsConnects.Add(1)
 
 	// Best-effort short backfill so a client that just reconnected does not
 	// have to re-derive state it may have missed while disconnected.
+	backfillCache := map[string]bool{}
 	for _, ev := range s.hub.recentEvents() {
+		if spaceID != "" && ev.spaceID != spaceID {
+			continue
+		}
+		if !s.spaceReadable(authCtx, ev.spaceID, backfillCache) {
+			continue
+		}
 		select {
-		case c.send <- ev:
+		case c.send <- ev.raw:
 		default:
 		}
 	}
@@ -255,8 +304,30 @@ func (s *Server) bridgeEventListener(_ context.Context, evt *protocol.Collaborat
 	if err != nil {
 		return
 	}
-	s.hub.recordForReplay(evt.ID, encoded)
-	s.hub.broadcast(evt.SpaceID, encoded)
+	s.hub.recordForReplay(evt.ID, evt.SpaceID, encoded)
+	// Re-authorize every recipient against the event's space: the caller
+	// must be a member, and the connection's tenant must own the space.
+	// Decisions are memoized per tenant for this one broadcast.
+	var cacheMu sync.Mutex
+	perTenant := map[string]map[string]bool{}
+	s.hub.broadcast(evt.SpaceID, encoded, func(c *wsClient) bool {
+		ctx := c.authCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		key := ""
+		if id, err := tenant.FromContext(ctx); err == nil {
+			key = id.Tenant
+		}
+		cacheMu.Lock()
+		defer cacheMu.Unlock()
+		cache, ok := perTenant[key]
+		if !ok {
+			cache = map[string]bool{}
+			perTenant[key] = cache
+		}
+		return s.spaceReadable(ctx, evt.SpaceID, cache)
+	})
 }
 
 // checkOrigin enforces a strict, explicit allowlist. An empty allowlist

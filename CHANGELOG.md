@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- **Bridge inbox bound to the authenticated identity (E08-R037).** Previously, `GET /api/v1/inbox` honored a caller-supplied `?participant=`, so one bridge token could read another participant's inbox. The inbox is now always the bridge caller's own. A `participant` parameter that names anyone else is refused with `403`.
+- **Space, session, task and tenant authorization on every bridge endpoint.** `workspaces`, `inbox`, `messages`, `tasks`, `findings`/`reviews`, `artifacts`, `events` and the events WebSocket now require the caller to be a member of the referenced space or session. When the token carries a tenant (OAuth introspection), the resource must belong to that tenant. Listings and event replay/broadcast are filtered accordingly. `POST /api/v1/findings` also refuses a `source_agent` naming another participant.
+- **MCP tools.** `change.create` no longer accepts an `author` other than the authenticated caller. Previously, a non-writable caller could open a MeshCommit change under the writer's identity. Space-scoped `collaboration.*` tools and the change tools now require space membership and a matching tenant. `collaboration.thread` and inboxes hide messages from restricted channels the caller may not read.
+- New engine helpers: `collaboration.Engine.AuthorizeSpaceAccess`, `AuthorizeSessionAccess`, `CheckSpaceAccess`, `CheckChannelRead`, and the `ErrSpaceAccessDenied` sentinel. See [docs/security.md](docs/security.md#identity-binding-and-scope-authorization-bridge-and-mcp).
+
+### Fixed
+
+- Bridge `statusWriter` no longer issues a duplicate `WriteHeader`, which logged "superfluous response.WriteHeader call" on every successful response.
+
 ## [0.3.0] - 2026-09-19
 
 ### Added

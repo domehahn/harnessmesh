@@ -3241,9 +3241,34 @@ func (e *Engine) GetInbox(ctx context.Context, spaceID, participantID string, si
 		return nil, err
 	}
 
+	// Never surface messages from channels the participant is not allowed
+	// to read (selected-participant / selected-capability channels), even
+	// though they live in a space the participant belongs to.
+	space, _ := e.store.GetSpace(ctx, spaceID)
+	channelAllowed := map[string]bool{}
+	canReadChannel := func(channelID string) bool {
+		if space == nil || channelID == "" {
+			return true
+		}
+		if allowed, ok := channelAllowed[channelID]; ok {
+			return allowed
+		}
+		allowed := true
+		if ch, chErr := e.store.GetChannel(ctx, spaceID, channelID); chErr == nil && ch != nil {
+			if ch.Visibility == protocol.ChannelVisibilitySelectedParticipants || ch.Visibility == protocol.ChannelVisibilitySelectedCapabilities {
+				allowed = e.checkChannelAccess(space, ch, participantID) == nil
+			}
+		}
+		channelAllowed[channelID] = allowed
+		return allowed
+	}
+
 	var items []protocol.InboxItem
 	for _, m := range msgs {
 		if since != nil && m.CreatedAt.Before(*since) {
+			continue
+		}
+		if !canReadChannel(m.ChannelID) {
 			continue
 		}
 
