@@ -36,20 +36,49 @@ type Graph struct {
 	Nodes []Capability        `json:"nodes"`
 	Edges map[string][]string `json:"edges,omitempty"`
 }
+
+// Rule is one declarative policy rule. ID is optional; when set it is
+// reported as the decision's rule_id so a caller can tell which rule denied.
+// The JSON names match the YAML subset accepted by LoadPolicy.
 type Rule struct {
-	Effect, Agent, Tool, Path, Operation, Network, Reason string `json:"-"`
+	ID        string `json:"id,omitempty"`
+	Effect    string `json:"effect,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	Tool      string `json:"tool,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	Network   string `json:"network,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 type Policy struct {
 	Deny            []Rule `json:"deny,omitempty"`
 	RequireApproval []Rule `json:"require_approval,omitempty"`
 }
 type Decision struct {
-	Allowed          bool     `json:"allowed"`
-	RequiresApproval bool     `json:"requires_approval,omitempty"`
-	RiskScore        int      `json:"risk_score"`
-	Reason           string   `json:"reason,omitempty"`
-	Findings         []string `json:"findings,omitempty"`
+	Allowed          bool   `json:"allowed"`
+	RequiresApproval bool   `json:"requires_approval,omitempty"`
+	RiskScore        int    `json:"risk_score"`
+	Reason           string `json:"reason,omitempty"`
+	// RuleID names what produced a non-allow decision: the rule's ID, or
+	// its position ("deny[0]", "require_approval[1]") when it has none, or
+	// a fixed built-in identifier such as RuleRiskThreshold.
+	RuleID   string   `json:"rule_id,omitempty"`
+	Findings []string `json:"findings,omitempty"`
 }
+
+// Built-in rule identifiers of decisions not produced by a policy rule.
+const (
+	RuleRiskThreshold = "builtin:risk-threshold"
+	RuleCrossTenant   = "builtin:cross-tenant-data-flow"
+)
+
+func ruleID(r Rule, section string, index int) string {
+	if id := strings.TrimSpace(r.ID); id != "" {
+		return id
+	}
+	return fmt.Sprintf("%s[%d]", section, index)
+}
+
 type Evidence struct {
 	Version      int           `json:"version"`
 	SessionID    string        `json:"session_id,omitempty"`
@@ -83,18 +112,18 @@ func Analyze(text string) (string, int, []string) {
 }
 
 func Evaluate(policy Policy, agent, tool, path, operation, network string, risk int) Decision {
-	for _, rule := range policy.Deny {
+	for i, rule := range policy.Deny {
 		if matches(rule, agent, tool, path, operation, network) {
-			return Decision{Allowed: false, RiskScore: risk, Reason: first(rule.Reason, "denied by assurance policy"), Findings: []string{"policy-deny"}}
+			return Decision{Allowed: false, RiskScore: risk, Reason: first(rule.Reason, "denied by assurance policy"), RuleID: ruleID(rule, "deny", i), Findings: []string{"policy-deny"}}
 		}
 	}
-	for _, rule := range policy.RequireApproval {
+	for i, rule := range policy.RequireApproval {
 		if matches(rule, agent, tool, path, operation, network) {
-			return Decision{Allowed: false, RequiresApproval: true, RiskScore: risk, Reason: first(rule.Reason, "human approval required"), Findings: []string{"approval-required"}}
+			return Decision{Allowed: false, RequiresApproval: true, RiskScore: risk, Reason: first(rule.Reason, "human approval required"), RuleID: ruleID(rule, "require_approval", i), Findings: []string{"approval-required"}}
 		}
 	}
 	if risk >= 80 {
-		return Decision{Allowed: false, RiskScore: risk, Reason: "risk score exceeds runtime threshold", Findings: []string{"high-risk-content"}}
+		return Decision{Allowed: false, RiskScore: risk, Reason: "risk score exceeds runtime threshold", RuleID: RuleRiskThreshold, Findings: []string{"high-risk-content"}}
 	}
 	return Decision{Allowed: true, RiskScore: risk}
 }
@@ -364,6 +393,8 @@ func LoadPolicy(path string) (Policy, error) {
 		}
 		key, value := strings.TrimSpace(parts[0]), strings.Trim(strings.TrimSpace(parts[1]), "\"'")
 		switch key {
+		case "id":
+			current.ID = value
 		case "agent":
 			current.Agent = value
 		case "tool":

@@ -58,6 +58,12 @@ type Config struct {
 	OAuthClientSecret     string
 	RequiredScope         string
 	A2AHandler            http.Handler
+	// FirewallPolicyFile is the assurance policy (JSON or the YAML subset of
+	// assurance.LoadPolicy) the decision-only action firewall endpoint
+	// evaluates against; it is re-read on every decision. Empty means only
+	// the built-in checks (risk threshold). A file that cannot be loaded
+	// makes every decision a deny.
+	FirewallPolicyFile string
 }
 
 // Server is the bridge's HTTP(+WebSocket) server.
@@ -154,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("/api/v1/findings", s.handleFindings)
 	api.HandleFunc("/api/v1/reviews", s.handleFindings) // reviews == findings; see docs/chatgpt-integration.md
 	api.HandleFunc("/api/v1/events", s.handleEventsPoll)
+	api.HandleFunc("/api/v1/firewall/decisions", s.handleFirewallDecision)
 	if s.cfg.WebSocketEnabled {
 		api.HandleFunc("/api/v1/events/ws", s.serveWebSocket)
 	}

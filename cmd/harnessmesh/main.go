@@ -1640,6 +1640,7 @@ func bridgeServe(args []string) error {
 		OAuthClientSecret:     os.Getenv("HARNESSMESH_BRIDGE_OAUTH_CLIENT_SECRET"),
 		RequiredScope:         os.Getenv("HARNESSMESH_BRIDGE_REQUIRED_SCOPE"),
 		A2AHandler:            a2aHandler,
+		FirewallPolicyFile:    os.Getenv("HARNESSMESH_POLICY_FILE"),
 	})
 	defer srv.Close()
 

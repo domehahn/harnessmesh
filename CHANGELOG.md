@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Action firewall decision endpoint.** `POST /api/v1/firewall/decisions` on the bridge exposes `assurance.EvaluateAction` to an authenticated control plane as a decision-only API: allow, deny or require_approval with reason and `rule_id`. It never executes anything, and every failure (malformed input, tenant mismatch, unloadable policy) answers with a deny body. Policy rules may now carry an `id`. See [docs/security.md](docs/security.md#action-firewall-decision-endpoint).
+
 ### Security
 
 - **Bridge inbox bound to the authenticated identity (E08-R037).** Previously, `GET /api/v1/inbox` honored a caller-supplied `?participant=`, so one bridge token could read another participant's inbox. The inbox is now always the bridge caller's own. A `participant` parameter that names anyone else is refused with `403`.
@@ -12,6 +16,8 @@ All notable changes to this project will be documented in this file.
 - New engine helpers: `collaboration.Engine.AuthorizeSpaceAccess`, `AuthorizeSessionAccess`, `CheckSpaceAccess`, `CheckChannelRead`, and the `ErrSpaceAccessDenied` sentinel. See [docs/security.md](docs/security.md#identity-binding-and-scope-authorization-bridge-and-mcp).
 
 ### Fixed
+
+- A JSON assurance policy (`HARNESSMESH_POLICY_FILE`) lost every rule field (the `Rule` fields were tagged `json:"-"`), so each JSON rule matched every action. JSON rules now use the same field names as the YAML subset.
 
 - Bridge `statusWriter` no longer issues a duplicate `WriteHeader`, which logged "superfluous response.WriteHeader call" on every successful response.
 

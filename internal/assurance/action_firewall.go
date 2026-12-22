@@ -66,6 +66,7 @@ func EvaluateAction(ctx context.Context, policy Policy, action Action, flows []D
 			decision.Allowed = false
 			decision.RequiresApproval = false
 			decision.Reason = first(flows[i].Reason, "cross-tenant data flow is not allowed")
+			decision.RuleID = RuleCrossTenant
 			decision.Findings = append(decision.Findings, "cross-tenant-data-flow")
 		}
 	}
