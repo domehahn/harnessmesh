@@ -14,7 +14,7 @@ func TestEvaluateActionBlocksCrossTenantFlowWithExplanation(t *testing.T) {
 	if err == nil || decision.Allowed || decision.BlockedWhy == "" {
 		t.Fatalf("expected explainable block: %#v err=%v", decision, err)
 	}
-	if !strings.Contains(decision.BlockedWhy, "cross-tenant") {
+	if !strings.Contains(decision.BlockedWhy, "cross-tenant") || decision.RuleID != RuleCrossTenant {
 		t.Fatalf("unexpected explanation: %s", decision.BlockedWhy)
 	}
 }

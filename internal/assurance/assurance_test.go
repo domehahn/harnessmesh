@@ -60,3 +60,36 @@ func TestEvaluateOPA(t *testing.T) {
 		t.Fatalf("allowed=%v err=%v", allowed, err)
 	}
 }
+
+func TestLoadPolicyJSONKeepsRuleFieldsAndIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(path, []byte(`{"deny":[{"id":"no-shell","tool":"shell"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := LoadPolicy(path)
+	if err != nil || len(policy.Deny) != 1 || policy.Deny[0].Tool != "shell" || policy.Deny[0].ID != "no-shell" {
+		t.Fatalf("policy=%+v err=%v", policy, err)
+	}
+	// before the JSON tags a JSON rule decoded as an empty rule that matched every action
+	if d := Evaluate(policy, "a", "read_file", "", "op", "", 0); !d.Allowed {
+		t.Fatalf("unrelated tool denied: %+v", d)
+	}
+	if d := Evaluate(policy, "a", "shell", "", "op", "", 0); d.Allowed || d.RuleID != "no-shell" {
+		t.Fatalf("want deny by no-shell: %+v", d)
+	}
+}
+
+func TestEvaluateNamesTheDecidingRule(t *testing.T) {
+	policy := Policy{Deny: []Rule{{Tool: "a"}, {ID: "named", Tool: "b"}}, RequireApproval: []Rule{{Tool: "c"}}}
+	for tool, want := range map[string]string{"a": "deny[0]", "b": "named", "c": "require_approval[0]"} {
+		if d := Evaluate(policy, "x", tool, "", "op", "", 0); d.Allowed || d.RuleID != want {
+			t.Fatalf("%s: want %s, got %+v", tool, want, d)
+		}
+	}
+	if d := Evaluate(policy, "x", "d", "", "op", "", 90); d.Allowed || d.RuleID != RuleRiskThreshold {
+		t.Fatalf("risk: %+v", d)
+	}
+	if d := Evaluate(policy, "x", "d", "", "op", "", 0); !d.Allowed || d.RuleID != "" {
+		t.Fatalf("allow: %+v", d)
+	}
+}

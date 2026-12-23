@@ -69,6 +69,26 @@ The bridge's `?participant=` parameter is kept only for backward compatibility. 
 
 A refusal never includes the protected content. Tests: `internal/bridge/authz_test.go` (including the two-bridge regression test `TestBridge_TwoBridgesInboxIsolation`), `internal/mcp/authz_test.go` and `internal/collaboration/access_test.go`.
 
+## Action Firewall Decision Endpoint
+
+`POST /api/v1/firewall/decisions` on the bridge exposes the action firewall (`assurance.EvaluateAction`) to an authenticated control plane, such as a capability broker that wants an additional, independent deny before it lets an agent's proposed tool call run. The endpoint only decides. It never executes the action, never creates an approval and never reads or writes collaboration state.
+
+It sits behind the same middleware as every other `/api/v1/` route: bearer token or OAuth introspection, strict CORS, rate limit. An unconfigured bridge accepts no requests. When the token carries a tenant identity (OAuth), the request's `tenant` must equal it; otherwise the answer is `403`.
+
+Request (a JSON object; unknown fields, trailing data, control characters and fields over 4096 bytes are refused; body at most 1 MiB):
+
+| Field | Required | Meaning |
+| :--- | :--- | :--- |
+| `tenant`, `agent`, `tool`, `operation` | yes | Who acts (the caller's authoritative view, never model output) and what is proposed |
+| `project`, `session_id`, `skill`, `target`, `path`, `network`, `data_class` | no | Matched by policy rules (`agent`, `tool`, `path`, `operation`, `network`) and bound into the action digest |
+| `args` | no | The proposed arguments as a JSON object; analysed for sensitive references and instruction-override content |
+
+Response (`200`): `decision` (`allow`, `deny` or `require_approval`), `allowed`, `requires_approval`, `reason`, `rule_id`, `risk_score`, `findings`, `action_digest`, `evaluated_at`, `evaluated_for` (the bridge caller) and `executed` (always `false`). `rule_id` is the matching rule's `id`, or its position such as `deny[1]` when it has none. Built-in decisions use `builtin:risk-threshold` and `builtin:cross-tenant-data-flow`. `require_approval` is not an allow.
+
+Every failure answers with a deny body (`decision: "deny"`, `allowed: false`): malformed input `400` (`request:malformed`), wrong method `405`, tenant mismatch `403` (`request:tenant-mismatch`), and a policy file that cannot be loaded `503` (`policy:unavailable`). Missing or wrong credentials get `401`. The policy is `HARNESSMESH_POLICY_FILE` (JSON or the YAML subset of `configs/assurance-policy.example.yaml`; rules may carry an `id`), re-read on each decision. Without one, only the built-in checks apply.
+
+Tests: `internal/bridge/firewall_test.go`.
+
 ## Agent Sandbox Policies
 
 Adapters may use `executil.SandboxPolicy` to restrict executable names and working directories. Production deployments should provide explicit command and path allowlists, deny secret directories, and run the harness process under a dedicated OS user or container.
